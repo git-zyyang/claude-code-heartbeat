@@ -5,12 +5,13 @@
 # Usage:
 #   ./monitor.sh [project_dir]
 #
-# If no directory is specified, uses the current directory.
+# Supports multiple concurrent sessions. Each session writes to
+# .claude_heartbeats/<pid>.json, and this monitor shows them all.
 
 set -e
 
 PROJECT_DIR="${1:-$(pwd)}"
-HEARTBEAT_FILE="${PROJECT_DIR}/.claude_heartbeat"
+HEARTBEAT_DIR="${PROJECT_DIR}/.claude_heartbeats"
 TASK_FILE="${PROJECT_DIR}/task.md"
 REFRESH=2
 
@@ -27,17 +28,14 @@ NC='\033[0m'
 elapsed_seconds() {
     local ts="$1"
     if date --version >/dev/null 2>&1; then
-        # GNU date (Linux)
         local beat_epoch=$(date -u -d "$ts" "+%s" 2>/dev/null || echo "0")
     else
-        # BSD date (macOS)
         local beat_epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$ts" "+%s" 2>/dev/null || echo "0")
     fi
     local now_epoch=$(date -u "+%s")
     echo $(( now_epoch - beat_epoch ))
 }
 
-# Cross-platform stat for modification time
 file_mod_time() {
     if stat --version >/dev/null 2>&1; then
         stat -c "%Y" "$1" 2>/dev/null || echo "0"
@@ -57,6 +55,79 @@ format_elapsed() {
     fi
 }
 
+status_indicator() {
+    local elapsed=$1
+    local status=$2
+
+    if [ "$status" = "done" ]; then
+        echo -e "${GREEN}● Done${NC}"
+    elif [ "$elapsed" -lt 30 ]; then
+        echo -e "${GREEN}● Running${NC}  ($(format_elapsed $elapsed) ago)"
+    elif [ "$elapsed" -lt 120 ]; then
+        echo -e "${YELLOW}● Thinking${NC}  ($(format_elapsed $elapsed) ago)"
+    elif [ "$elapsed" -lt 300 ]; then
+        echo -e "${YELLOW}○ Paused?${NC}  ($(format_elapsed $elapsed) idle)"
+    else
+        echo -e "${RED}○ Stopped?${NC}  ($(format_elapsed $elapsed) idle)"
+    fi
+}
+
+show_sessions() {
+    if [ ! -d "$HEARTBEAT_DIR" ]; then
+        echo -e "  ${DIM}No sessions detected. Start Claude Code to begin.${NC}"
+        echo ""
+        return
+    fi
+
+    local count=0
+    local now_epoch=$(date -u "+%s")
+
+    for hb_file in "$HEARTBEAT_DIR"/*.json; do
+        [ -f "$hb_file" ] || continue
+
+        local data=$(python3 -c "
+import json, sys
+try:
+    d = json.load(open('$hb_file'))
+    print(d.get('timestamp',''), d.get('local_time','?'), d.get('status','?'), d.get('pid','?'), d.get('cwd','?'))
+except: print('' '?' '?' '?' '?')
+" 2>/dev/null)
+
+        local ts=$(echo "$data" | awk '{print $1}')
+        local local_time=$(echo "$data" | awk '{print $2}')
+        local status=$(echo "$data" | awk '{print $3}')
+        local pid=$(echo "$data" | awk '{print $4}')
+        local cwd=$(echo "$data" | awk '{$1=$2=$3=$4=""; print}' | sed 's/^ *//')
+
+        local elapsed=99999
+        if [ -n "$ts" ]; then
+            elapsed=$(elapsed_seconds "$ts")
+        fi
+
+        # Auto-clean: remove heartbeats older than 1 hour with status "done"
+        if [ "$status" = "done" ] && [ "$elapsed" -gt 3600 ]; then
+            rm -f "$hb_file"
+            continue
+        fi
+
+        count=$((count + 1))
+
+        # Session header
+        local short_cwd="${cwd##*/}"
+        [ -z "$short_cwd" ] && short_cwd="$cwd"
+
+        echo -e "  ${BOLD}Session #${count}${NC} [pid:${pid}] ${DIM}${short_cwd}${NC}"
+        echo -e "    Status:  $(status_indicator $elapsed $status)"
+        echo -e "    Beat:    ${local_time}"
+        echo ""
+    done
+
+    if [ "$count" -eq 0 ]; then
+        echo -e "  ${DIM}No active sessions.${NC}"
+        echo ""
+    fi
+}
+
 show_dashboard() {
     printf '\033[2J\033[H'
     echo -e "${BOLD}+--------------------------------------------------+${NC}"
@@ -64,41 +135,15 @@ show_dashboard() {
     echo -e "${BOLD}+--------------------------------------------------+${NC}"
     echo ""
 
-    # ---- Heartbeat Status ----
-    if [ -f "$HEARTBEAT_FILE" ]; then
-        local local_time=$(python3 -c "import json; d=json.load(open('$HEARTBEAT_FILE')); print(d.get('local_time','?'))" 2>/dev/null || echo "?")
-        local status=$(python3 -c "import json; d=json.load(open('$HEARTBEAT_FILE')); print(d.get('status','?'))" 2>/dev/null || echo "?")
-        local ts=$(python3 -c "import json; d=json.load(open('$HEARTBEAT_FILE')); print(d.get('timestamp',''))" 2>/dev/null || echo "")
-
-        local elapsed="?"
-        if [ -n "$ts" ]; then
-            elapsed=$(elapsed_seconds "$ts")
-        fi
-
-        if [ "$status" = "done" ]; then
-            echo -e "  Status:    ${GREEN}● Done${NC}"
-        elif [ "$elapsed" != "?" ] && [ "$elapsed" -lt 30 ]; then
-            echo -e "  Status:    ${GREEN}● Running${NC}  (active $(format_elapsed $elapsed) ago)"
-        elif [ "$elapsed" != "?" ] && [ "$elapsed" -lt 120 ]; then
-            echo -e "  Status:    ${YELLOW}● Thinking${NC}  (active $(format_elapsed $elapsed) ago)"
-        elif [ "$elapsed" != "?" ] && [ "$elapsed" -lt 300 ]; then
-            echo -e "  Status:    ${YELLOW}○ Maybe paused${NC}  ($(format_elapsed $elapsed) idle)"
-        else
-            echo -e "  Status:    ${RED}○ Likely stopped${NC}  ($(format_elapsed $elapsed) idle)"
-        fi
-
-        echo -e "  Last beat: ${local_time}"
-        echo ""
-    else
-        echo -e "  Status:    ${DIM}○ Waiting${NC} (no heartbeat file detected)"
-        echo ""
-    fi
+    # ---- Sessions ----
+    echo -e "${BOLD}---- Sessions ----${NC}"
+    show_sessions
 
     # ---- Task Progress ----
     echo -e "${BOLD}---- Task Progress ----${NC}"
     if [ -f "$TASK_FILE" ]; then
         local title=$(head -5 "$TASK_FILE" | grep -m1 "^#" | sed 's/^#* *//')
-        [ -n "$title" ] && echo -e "  Task:    ${BOLD}${title}${NC}"
+        [ -n "$title" ] && echo -e "  Task:     ${BOLD}${title}${NC}"
 
         local done_count=$(grep -cE '^\s*-\s*\[x\]|^\s*-\s*\[X\]' "$TASK_FILE" 2>/dev/null || echo "0")
         local todo_count=$(grep -cE '^\s*-\s*\[ \]' "$TASK_FILE" 2>/dev/null || echo "0")
@@ -117,7 +162,6 @@ show_dashboard() {
         fi
         echo ""
 
-        # Pending items (up to 5)
         local pending=$(grep -E '^\s*-\s*\[ \]' "$TASK_FILE" 2>/dev/null | head -5)
         if [ -n "$pending" ]; then
             echo -e "${BOLD}  Pending:${NC}"
@@ -126,7 +170,6 @@ show_dashboard() {
             done
         fi
 
-        # Recently completed (last 3)
         local completed=$(grep -E '^\s*-\s*\[x\]|^\s*-\s*\[X\]' "$TASK_FILE" 2>/dev/null | tail -3)
         if [ -n "$completed" ]; then
             echo ""
@@ -146,7 +189,6 @@ show_dashboard() {
     local now_epoch=$(date -u "+%s")
     local five_min_ago=$((now_epoch - 300))
 
-    # Find recently modified files (cross-platform)
     local found=0
     while IFS= read -r f; do
         local mod_epoch=$(file_mod_time "$f")
@@ -161,7 +203,7 @@ show_dashboard() {
             found=$((found + 1))
             [ "$found" -ge 5 ] && break
         fi
-    done < <(find "$PROJECT_DIR" -maxdepth 3 \( -name "*.md" -o -name "*.py" -o -name "*.ts" -o -name "*.js" -o -name "*.tex" \) -type f 2>/dev/null | head -50)
+    done < <(find "$PROJECT_DIR" -maxdepth 3 \( -name "*.md" -o -name "*.py" -o -name "*.ts" -o -name "*.js" -o -name "*.tex" \) -not -path "*/.claude_heartbeats/*" -type f 2>/dev/null | head -50)
 
     [ "$found" -eq 0 ] && echo -e "  ${DIM}(none)${NC}"
 

@@ -15,8 +15,14 @@ You kick off a complex task in Claude Code, switch to another window, come back 
 |        Claude Code Heartbeat Monitor              |
 +--------------------------------------------------+
 
-  Status:    ● Running  (active 3s ago)
-  Last beat: 14:32:07
+---- Sessions ----
+  Session #1 [pid:42831] my-project
+    Status:  ● Running  (3s ago)
+    Beat:    14:32:07
+
+  Session #2 [pid:43502] another-project
+    Status:  ● Thinking  (45s ago)
+    Beat:    14:31:22
 
 ---- Task Progress ----
   Task:    Refactor authentication module
@@ -44,12 +50,12 @@ You kick off a complex task in Claude Code, switch to another window, come back 
 ```
 Claude Code runs a task
     ↓ every tool call (Read, Edit, Bash, etc.)
-PostToolUse hook → writes timestamp to .claude_heartbeat
+PostToolUse hook → writes timestamp to .claude_heartbeats/<pid>.json
     ↓ task ends
 Stop hook → marks status: "done"
 ```
 
-The monitor reads this file + your `task.md` (if it exists) and renders a dashboard.
+Each session gets its own heartbeat file (keyed by process ID), so multiple concurrent sessions are tracked independently. Finished sessions are auto-cleaned after 1 hour.
 
 ## Install
 
@@ -61,8 +67,8 @@ chmod +x install.sh monitor.sh
 ```
 
 That's it. The installer adds two tiny hooks to `~/.claude/settings.json`:
-- **PostToolUse**: writes `{"timestamp":"...","status":"running"}` to `.claude_heartbeat`
-- **Stop**: writes `{"timestamp":"...","status":"done"}` to `.claude_heartbeat`
+- **PostToolUse**: writes `{"timestamp":"...","status":"running","pid":"..."}` to `.claude_heartbeats/<pid>.json`
+- **Stop**: writes `{"timestamp":"...","status":"done","pid":"..."}` to `.claude_heartbeats/<pid>.json`
 
 ## Usage
 
@@ -85,10 +91,10 @@ ln -s /path/to/claude-code-heartbeat/monitor.sh /usr/local/bin/claude-monitor
 claude-monitor
 ```
 
-3. **Add `.claude_heartbeat` to .gitignore**:
+3. **Add `.claude_heartbeats/` to .gitignore**:
 
 ```bash
-echo '.claude_heartbeat' >> .gitignore
+echo '.claude_heartbeats/' >> .gitignore
 ```
 
 ## Status Indicators
@@ -96,10 +102,10 @@ echo '.claude_heartbeat' >> .gitignore
 | Indicator | Time since last beat | Meaning |
 |-----------|---------------------|---------|
 | `● Running` (green) | < 30s | Actively calling tools |
-| `● Thinking` (yellow) | 30s – 2min | Reasoning between tool calls |
-| `○ Maybe paused` (yellow) | 2 – 5min | Might be waiting for user input |
-| `○ Likely stopped` (red) | > 5min | Probably finished or crashed |
-| `● Done` (green) | — | Task completed normally |
+| `● Thinking` (yellow) | 30s - 2min | Reasoning between tool calls |
+| `○ Paused?` (yellow) | 2 - 5min | Might be waiting for user input |
+| `○ Stopped?` (red) | > 5min | Probably finished or crashed |
+| `● Done` (green) | - | Task completed normally |
 
 ## Task Progress
 
@@ -113,9 +119,26 @@ If your project has a `task.md` with checkboxes, the monitor shows a progress ba
 - [ ] Step 4
 ```
 
-→ `Progress: [===============...............] 50% (2/4)`
+Shows: `Progress: [===============...............] 50% (2/4)`
 
 This works with Claude Code's built-in TodoWrite tool and any `task.md` convention.
+
+## Multiple Sessions
+
+Run multiple Claude Code sessions in the same project — each gets tracked independently:
+
+```
+---- Sessions ----
+  Session #1 [pid:42831] my-project
+    Status:  ● Running  (3s ago)
+    Beat:    14:32:07
+
+  Session #2 [pid:43502] my-project
+    Status:  ● Done
+    Beat:    14:28:15
+```
+
+Sessions with status "done" are auto-cleaned after 1 hour.
 
 ## Uninstall
 
@@ -133,12 +156,12 @@ Removes the heartbeat hooks from settings.json. Your other hooks are untouched.
 
 ## How It's Built
 
-The entire system is ~5KB:
+The entire system is ~6KB:
 - `install.sh` — injects hooks via Python JSON manipulation (safe, no regex)
 - `uninstall.sh` — removes only heartbeat hooks
 - `monitor.sh` — pure bash dashboard, cross-platform (macOS + Linux)
 
-No dependencies. No background daemons. No config files. Just a hook and a script.
+No dependencies. No background daemons. No config files. Just hooks and a script.
 
 ## License
 

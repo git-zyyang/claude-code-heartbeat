@@ -19,7 +19,7 @@ if [ ! -f "$SETTINGS_FILE" ]; then
 fi
 
 # Check if already installed
-if grep -q "claude_heartbeat" "$SETTINGS_FILE" 2>/dev/null; then
+if grep -q "claude_heartbeats" "$SETTINGS_FILE" 2>/dev/null; then
     echo "Heartbeat hooks are already installed."
     echo "To reinstall, run: ./uninstall.sh first"
     exit 0
@@ -29,27 +29,25 @@ fi
 cp "$SETTINGS_FILE" "${SETTINGS_FILE}.bak"
 echo "Backed up settings to ${SETTINGS_FILE}.bak"
 
-# Use python3 to safely modify JSON (available on macOS and most Linux)
+# Use python3 to safely modify JSON
 python3 << 'PYEOF'
-import json
-import sys
+import json, os
 
-settings_file = sys.argv[1] if len(sys.argv) > 1 else f"{__import__('os').environ['HOME']}/.claude/settings.json"
+settings_file = f"{os.environ['HOME']}/.claude/settings.json"
 
 with open(settings_file, 'r') as f:
     settings = json.load(f)
 
 hooks = settings.setdefault('hooks', {})
 
-# PostToolUse heartbeat
+# PostToolUse heartbeat — each session writes to .claude_heartbeats/<pid>.json
 post_hooks = hooks.setdefault('PostToolUse', [])
 heartbeat_hook = {
     "type": "command",
-    "command": "printf '{\"timestamp\":\"%s\",\"local_time\":\"%s\",\"status\":\"running\"}' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(date '+%H:%M:%S')\" > .claude_heartbeat",
+    "command": "mkdir -p .claude_heartbeats && printf '{\"timestamp\":\"%s\",\"local_time\":\"%s\",\"status\":\"running\",\"pid\":\"%s\",\"cwd\":\"%s\"}' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(date '+%H:%M:%S')\" \"$PPID\" \"$(pwd)\" > .claude_heartbeats/$PPID.json",
     "timeout": 5
 }
 
-# Find existing matcher:"*" entry or create one
 found = False
 for entry in post_hooks:
     if entry.get('matcher') == '*':
@@ -66,7 +64,7 @@ if not found:
 stop_hooks = hooks.setdefault('Stop', [])
 done_hook = {
     "type": "command",
-    "command": "printf '{\"timestamp\":\"%s\",\"local_time\":\"%s\",\"status\":\"done\"}' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(date '+%H:%M:%S')\" > .claude_heartbeat",
+    "command": "mkdir -p .claude_heartbeats && printf '{\"timestamp\":\"%s\",\"local_time\":\"%s\",\"status\":\"done\",\"pid\":\"%s\",\"cwd\":\"%s\"}' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(date '+%H:%M:%S')\" \"$PPID\" \"$(pwd)\" > .claude_heartbeats/$PPID.json",
     "timeout": 5
 }
 
@@ -91,6 +89,5 @@ echo "     claude-monitor          (if you added to PATH)"
 echo "     # or"
 echo "     /path/to/monitor.sh    (direct path)"
 echo ""
-echo "The heartbeat file (.claude_heartbeat) is written to your"
-echo "project's working directory. Add it to .gitignore:"
-echo "  echo '.claude_heartbeat' >> .gitignore"
+echo "Add .claude_heartbeats/ to .gitignore:"
+echo "  echo '.claude_heartbeats/' >> .gitignore"
